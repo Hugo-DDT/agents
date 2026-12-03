@@ -555,6 +555,15 @@ class SpeechStreamv2(stt.SpeechStream):
                     break
                 self._reconnect_event.clear()
             finally:
+                # Report audio already pushed on this connection. PeriodicCollector
+                # emits every 5s, and end_input() is the only other flush. aclose()
+                # cancels _run, so a hangup used to drop that partial window (#8920).
+                # Flux bills bytes sent, not WebSocket lifetime, so unlike the v1
+                # plugin this does not add a connection-lifetime remainder.
+                try:
+                    self._audio_duration_collector.flush()
+                except utils.aio.ChanClosed:
+                    pass
                 self._ws = None
                 if self._reconfigure_atask is not None:
                     await utils.aio.gracefully_cancel(self._reconfigure_atask)

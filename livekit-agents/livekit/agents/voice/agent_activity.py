@@ -1685,56 +1685,64 @@ class AgentActivity(RecognitionHooks):
             if isinstance(self._rt_session, _FallbackRealtimeSession):
                 self._rt_session._agent_session = None
 
-        if isinstance(self.stt, stt.STT):
-            self.stt.off("metrics_collected", self._on_metrics_collected)
-            self.stt.off("error", self._on_error)
-            self._session.off("conversation_item_added", self.stt._push_conversation_item)
+        # Keep metrics_collected until audio recognition has closed. Plugins
+        # report the final partial window from the stream close, and unsubscribing
+        # first drops it (#8920). Same ordering as the realtime session below.
+        closing_stt = self.stt if isinstance(self.stt, stt.STT) else None
+        if closing_stt is not None:
+            closing_stt.off("error", self._on_error)
+            self._session.off("conversation_item_added", closing_stt._push_conversation_item)
 
-        if isinstance(self.tts, tts.TTS):
-            self.tts.off("metrics_collected", self._on_metrics_collected)
-            self.tts.off("error", self._on_error)
+        try:
+            if isinstance(self.tts, tts.TTS):
+                self.tts.off("metrics_collected", self._on_metrics_collected)
+                self.tts.off("error", self._on_error)
 
-        if isinstance(self.vad, vad.VAD):
-            self.vad.off("metrics_collected", self._on_metrics_collected)
+            if isinstance(self.vad, vad.VAD):
+                self.vad.off("metrics_collected", self._on_metrics_collected)
 
-        if isinstance(self._interruption_detector, inference.AdaptiveInterruptionDetector):
-            self._interruption_detector.off("metrics_collected", self._on_metrics_collected)
-            self._interruption_detector.off("error", self._on_error)
+            if isinstance(self._interruption_detector, inference.AdaptiveInterruptionDetector):
+                self._interruption_detector.off("metrics_collected", self._on_metrics_collected)
+                self._interruption_detector.off("error", self._on_error)
 
-        if isinstance(self._turn_detection, inference.TurnDetector):
-            self._turn_detection.off("metrics_collected", self._on_metrics_collected)
+            if isinstance(self._turn_detection, inference.TurnDetector):
+                self._turn_detection.off("metrics_collected", self._on_metrics_collected)
 
-        self._session._keyterm_detector.off("metrics_collected", self._on_metrics_collected)
+            self._session._keyterm_detector.off("metrics_collected", self._on_metrics_collected)
 
-        if self._rt_session is not None:
-            rt_session, realtime_spans = self._rt_session, self._realtime_spans
+            if self._rt_session is not None:
+                rt_session, realtime_spans = self._rt_session, self._realtime_spans
 
-            def _on_rt_closed(closed: asyncio.Future[None]) -> None:
+                def _on_rt_closed(closed: asyncio.Future[None]) -> None:
+                    # after the close, so the final usage reported while closing is still counted
+                    rt_session.off("metrics_collected", self._on_metrics_collected)
+                    rt_session.off("_delegated_response", self._on_delegated_response)
+                    # the session closed under a delegation still in flight
+                    for span in self._delegation_spans.values():
+                        gen_ai_telemetry.set_error_type(span, "session_closed")
+                        span.end()
+                    self._delegation_spans.clear()
+                    if realtime_spans is not None:
+                        realtime_spans.clear()
+                    self._session._rt_closing.discard(closed)
+                    if not closed.cancelled() and (exc := closed.exception()) is not None:
+                        logger.error("error closing the realtime session", exc_info=exc)
+
+                closed = await rt_session._release_and_close()
+                if closed.done():
+                    _on_rt_closed(closed)
+                else:
+                    # the provider is still confirming the close (GPT-Live waits for its final usage);
+                    # the session owns the rest, so the next agent starts meanwhile
+                    self._session._rt_closing.add(closed)
+                    closed.add_done_callback(_on_rt_closed)
+
+            if self._audio_recognition is not None:
+                await self._audio_recognition._aclose()
+        finally:
+            if closing_stt is not None:
                 # after the close, so the final usage reported while closing is still counted
-                rt_session.off("metrics_collected", self._on_metrics_collected)
-                rt_session.off("_delegated_response", self._on_delegated_response)
-                # the session closed under a delegation still in flight
-                for span in self._delegation_spans.values():
-                    gen_ai_telemetry.set_error_type(span, "session_closed")
-                    span.end()
-                self._delegation_spans.clear()
-                if realtime_spans is not None:
-                    realtime_spans.clear()
-                self._session._rt_closing.discard(closed)
-                if not closed.cancelled() and (exc := closed.exception()) is not None:
-                    logger.error("error closing the realtime session", exc_info=exc)
-
-            closed = await rt_session._release_and_close()
-            if closed.done():
-                _on_rt_closed(closed)
-            else:
-                # the provider is still confirming the close (GPT-Live waits for its final usage);
-                # the session owns the rest, so the next agent starts meanwhile
-                self._session._rt_closing.add(closed)
-                closed.add_done_callback(_on_rt_closed)
-
-        if self._audio_recognition is not None:
-            await self._audio_recognition._aclose()
+                closing_stt.off("metrics_collected", self._on_metrics_collected)
 
         await self._cancel_speech_pause(
             old_task=self._cancel_speech_pause_task,
